@@ -1,7 +1,7 @@
 x-preview:
-  service: ui
+  service: gateway
   port: 8080
-  note: 'Sign in: `${PREVIEW_OWNER_EMAIL:-owner@e2e.test}` / `${PREVIEW_OWNER_PASSWORD:-E2e-owner-pass-1}`'
+  note: 'Sign in: `${PREVIEW_OWNER_EMAIL:-owner@e2e.test}` / `${PREVIEW_OWNER_PASSWORD:-E2e-owner-pass-1}` · plugins: operation, sales, frontline'
 
 x-api: &api
   build:
@@ -22,6 +22,31 @@ x-api: &api
     FILES_LOCAL_DIR: /app/data/files
     EMAIL_DRIVER: log
 
+x-plugin-env: &plugin-env
+  NODE_ENV: production
+  CORE_URL: http://api:3400
+  CORE_UI_URL: ${PREVIEW_URL:-http://localhost:8080}
+  TRUST_PROXY_HOPS: '1'
+
+x-plugin: &plugin
+  restart: unless-stopped
+  pull_policy: always
+  entrypoint:
+    - sh
+    - -c
+    - |
+      s=/run/preview-secrets
+      export PLUGIN_SECRET="$$(cat $$s/$${PLUGIN_ID}_secret)" SECRETS_KEY="$$(cat $$s/$${PLUGIN_ID}_secrets_key)"
+      export DATA_URL="postgres://erxes_plugin_$${PLUGIN_ID}:$$(cat $$s/$${PLUGIN_ID}_db)@postgres:5432/erxes"
+      exec docker-entrypoint.sh "$$@"
+    - plugin
+  command: ['node', '--enable-source-maps', '--import', './dist/telemetry.mjs', 'dist/main.mjs']
+  volumes:
+    - secrets:/run/preview-secrets:ro
+  depends_on:
+    plugin-passwords: { condition: service_completed_successfully }
+    api: { condition: service_healthy }
+
 services:
   secrets:
     image: alpine/openssl
@@ -35,7 +60,12 @@ services:
         [ -f core_signing_key.pem ] || openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out core_signing_key.pem
         [ -f core_jwt_secret ] || openssl rand -base64 48 | tr -d '\n' > core_jwt_secret
         [ -f core_encryption_key ] || openssl rand -base64 32 | tr -d '\n' > core_encryption_key
-        chmod 644 core_signing_key.pem core_jwt_secret core_encryption_key
+        for id in operation sales frontline; do
+          [ -f $${id}_secret ] || openssl rand -hex 32 | tr -d '\n' > $${id}_secret
+          [ -f $${id}_db ] || openssl rand -hex 24 | tr -d '\n' > $${id}_db
+          [ -f $${id}_secrets_key ] || openssl rand -base64 32 | tr -d '\n' > $${id}_secrets_key
+        done
+        chmod 644 *
     volumes:
       - secrets:/out
 
@@ -70,11 +100,76 @@ services:
   api:
     <<: *api
     restart: unless-stopped
+    entrypoint:
+      - sh
+      - -c
+      - |
+        s=/run/preview-secrets
+        export CORE_PLUGIN_KEYS="operation:$$(cat $$s/operation_secret),sales:$$(cat $$s/sales_secret),frontline:$$(cat $$s/frontline_secret)"
+        exec docker-entrypoint.sh "$$@"
+      - api
+    command: ['node', '--enable-source-maps', '--import', './dist/instrumentation.js', 'dist/main.js']
     volumes:
       - secrets:/run/preview-secrets:ro
       - files:/app/data
     depends_on:
       migrate: { condition: service_completed_successfully }
+
+  plugin-roles:
+    <<: *api
+    command: ['node', 'dist/plugin-role.js', 'operation', 'sales', 'frontline', '--keep-password']
+    restart: 'no'
+    volumes:
+      - secrets:/run/preview-secrets:ro
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+  plugin-passwords:
+    image: postgres:18
+    restart: 'no'
+    environment:
+      PGHOST: postgres
+      PGUSER: erxes
+      PGPASSWORD: preview_owner
+      PGDATABASE: erxes
+    entrypoint:
+      - sh
+      - -c
+      - |
+        set -eu
+        for id in operation sales frontline; do
+          printf '%s\n' "SELECT format('ALTER ROLE %I LOGIN PASSWORD %L', :'role', :'pw') \gexec" |
+            psql -q -v ON_ERROR_STOP=1 -v role="erxes_plugin_$$id" -v pw="$$(cat /run/preview-secrets/$${id}_db)"
+        done
+    volumes:
+      - secrets:/run/preview-secrets:ro
+    depends_on:
+      plugin-roles: { condition: service_completed_successfully }
+
+  operation:
+    <<: *plugin
+    image: erxes/operation-plugin:main
+    environment:
+      <<: *plugin-env
+      PLUGIN_ID: operation
+      PUBLIC_URL: ${PREVIEW_URL:-http://localhost:8080}/plugins/operation
+
+  sales:
+    <<: *plugin
+    image: erxes/sales-plugin:main
+    environment:
+      <<: *plugin-env
+      PLUGIN_ID: sales
+      PUBLIC_URL: ${PREVIEW_URL:-http://localhost:8080}/plugins/sales
+      TIMEZONE: Asia/Ulaanbaatar
+
+  frontline:
+    <<: *plugin
+    image: erxes/frontline-plugin:main
+    environment:
+      <<: *plugin-env
+      PLUGIN_ID: frontline
+      PUBLIC_URL: ${PREVIEW_URL:-http://localhost:8080}/plugins/frontline
 
   ui:
     build:
@@ -85,6 +180,44 @@ services:
       CORE_API_URL: http://api:3400
     depends_on:
       api: { condition: service_healthy }
+
+  gateway:
+    image: nginx:1.29-alpine
+    restart: unless-stopped
+    environment:
+      NGINX_ENTRYPOINT_LOCAL_RESOLVERS: '1'
+    entrypoint:
+      - sh
+      - -c
+      - |
+        mkdir -p /etc/nginx/templates
+        cat > /etc/nginx/templates/default.conf.template <<'CONF'
+        map $$http_x_forwarded_proto $$forwarded_proto { default $$http_x_forwarded_proto; '' $$scheme; }
+        map $$http_upgrade $$connection { default upgrade; '' ''; }
+        server {
+          listen 8080;
+          client_max_body_size 60m;
+          resolver $${NGINX_LOCAL_RESOLVERS} valid=10s;
+          proxy_http_version 1.1;
+          proxy_set_header Host $$host;
+          proxy_set_header X-Forwarded-For $$proxy_add_x_forwarded_for;
+          proxy_set_header X-Forwarded-Proto $$forwarded_proto;
+          proxy_set_header Upgrade $$http_upgrade;
+          proxy_set_header Connection $$connection;
+          proxy_buffering off;
+          proxy_read_timeout 1h;
+          location ~ ^/plugins/(?<plugin>operation|sales|frontline)(?<rest>/.*)$$ {
+            proxy_pass http://$$plugin:3399$$rest$$is_args$$args;
+          }
+          location / {
+            set $$ui http://ui:8080;
+            proxy_pass $$ui;
+          }
+        }
+        CONF
+        exec /docker-entrypoint.sh nginx -g 'daemon off;'
+    depends_on:
+      ui: { condition: service_healthy }
 
   seed:
     image: curlimages/curl
@@ -107,6 +240,14 @@ services:
         call -c /tmp/jar -o /dev/null -d "{\"organizationName\":\"Preview\",\"subdomain\":\"$$SUBDOMAIN\",\"firstName\":\"Olivia\",\"lastName\":\"Owner\",\"email\":\"$$OWNER_EMAIL\",\"password\":\"$$OWNER_PASSWORD\"}" $$api/setup
         token=$$(awk '/erxes_session/ {print $$NF}' /tmp/jar)
         call -o /dev/null -H "authorization: Bearer $$token" -d '{"exampleData":true,"language":"en"}' $$api/auth/onboarded
+        for id in operation sales frontline; do
+          tries=0
+          until call -o /dev/null -H "authorization: Bearer $$token" -d '{}' $$api/plugins/$$id/install; do
+            tries=$$((tries + 1))
+            [ $$tries -lt 90 ] || { echo "could not install $$id"; break; }
+            sleep 2
+          done
+        done
         echo "seeded: sign in as $$OWNER_EMAIL"
 
 volumes:
